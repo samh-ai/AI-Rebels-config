@@ -62,7 +62,8 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
       echo "Downloading: $url (attempt $attempt/3, $DOWNLOAD_LIMIT_DESC)"
       start=$SECONDS
       rc=0
-      $DL_TIMEOUT_CMD hf download "$repo" "$repo_path" --local-dir "$dl_tmp" || rc=$?
+      # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
+      $DL_TIMEOUT_CMD env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp" || rc=$?
       if [ "$rc" -eq 0 ]; then
         mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
         echo "Finished: $filename in $((SECONDS - start))s (attempt $attempt/3)."

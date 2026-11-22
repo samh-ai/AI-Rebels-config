@@ -29,7 +29,8 @@ LOG_FILE="/workspace/sdxlinpaint-background.log"
     dl_tmp="$TMP_DIR/$filename"
     mkdir -p "$dest_dir" "$dl_tmp"
     echo "Downloading: $url"
-    hf download "$repo" "$repo_path" --local-dir "$dl_tmp"
+    # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
+    env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp"
     mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
   }
 
