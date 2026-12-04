@@ -30,7 +30,10 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
   export HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_PERFILE_SIZE=2gb
   export HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT=4gb
   export HF_HUB_DOWNLOAD_TIMEOUT=60
-  MAX_PARALLEL_DOWNLOADS=2
+  # aria2c writes straight to disk (no Xet buffering), so 4 files at once is safe.
+  # 4 files x 8 connections = 32 connections, same order as the measured 261 MB/s test.
+  # The Xet settings above only matter if we fall back to hf download.
+  MAX_PARALLEL_DOWNLOADS=4
 
   # Belt-and-suspenders even with xet disabled: HF_HUB_DOWNLOAD_TIMEOUT only bounds the
   # HTTP read timeout, not the whole `hf download` process, so a stuck download could still
@@ -51,9 +54,9 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
 
   # Dec 2026: HF's Xet path (what `hf download` uses) dropped to ~20 MB/s per file,
   # while plain HTTPS on the same resolve URL with parallel connections measured
-  # 261 MB/s from the same pod. So model files come down via aria2c, 16 connections
+  # 261 MB/s from the same pod. So model files come down via aria2c, 8 connections
   # per file. Falls back to `hf download` only if aria2c could not be installed.
-  ARIA2_OPTS=(-x 16 -s 16 -k 16M -c --file-allocation=none --auto-file-renaming=false
+  ARIA2_OPTS=(-x 8 -s 8 -k 16M -c --file-allocation=none --auto-file-renaming=false
     --allow-overwrite=true --connect-timeout=30 --timeout=60 --max-tries=5 --retry-wait=3
     --summary-interval=0 --console-log-level=warn --download-result=hide)
 
@@ -298,8 +301,6 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
   rm -rf "$TMP_DIR"
   mkdir -p "$TMP_DIR"
 
-  # Limit simultaneous hf processes, not Xet's internal transfer streams. Each process
-  # retains high-performance Xet behavior while its memory use is capped above.
   ALL_DOWNLOAD_QUEUE=(
     "${HF_MODELS[krea2_turbo_fp8_scaled.safetensors]}|$MODELS_DIR/diffusion_models"
     "${HF_MODELS[museByStableYogi_v35Int8Extended.safetensors]}|$MODELS_DIR/diffusion_models"
@@ -318,26 +319,37 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
     "${HF_MODELS[qwen_image_vae.safetensors]}|$MODELS_DIR/vae"
   )
 
-  wait_for_download_batch() {
-    local pid failed=0
-    for pid in "${DOWNLOAD_PIDS[@]}"; do
-      wait "$pid" || failed=1
-    done
-    DOWNLOAD_PIDS=()
-    return "$failed"
+  # Refill pool: keep MAX_PARALLEL_DOWNLOADS files in flight and start the next one the
+  # moment any finishes, so a big model never holds up the queue. Each file is still its
+  # own download_hf_file process with its own log lines, timeout and retries. Failures
+  # don't stop the others; every failed filename is listed at the end, then we die.
+  declare -A DOWNLOAD_PID_FILE=()
+  FAILED_DOWNLOADS=()
+
+  reap_one_download() {
+    local done_pid="" rc=0
+    wait -n -p done_pid "${!DOWNLOAD_PID_FILE[@]}" || rc=$?
+    if [ -z "$done_pid" ]; then return 0; fi
+    if [ "$rc" -ne 0 ]; then FAILED_DOWNLOADS+=("${DOWNLOAD_PID_FILE[$done_pid]}"); fi
+    unset "DOWNLOAD_PID_FILE[$done_pid]"
   }
 
-  echo "Downloading ${#ALL_DOWNLOAD_QUEUE[@]} files (max $MAX_PARALLEL_DOWNLOADS at once)..."
-  DOWNLOAD_PIDS=()
+  echo "Downloading ${#ALL_DOWNLOAD_QUEUE[@]} files (max $MAX_PARALLEL_DOWNLOADS at once, next starts as soon as one finishes)..."
   for entry in "${ALL_DOWNLOAD_QUEUE[@]}"; do
+    while [ "${#DOWNLOAD_PID_FILE[@]}" -ge "$MAX_PARALLEL_DOWNLOADS" ]; do
+      reap_one_download
+    done
     download_hf_file "${entry%%|*}" "${entry##*|}" &
-    DOWNLOAD_PIDS+=("$!")
-    if [ "${#DOWNLOAD_PIDS[@]}" -ge "$MAX_PARALLEL_DOWNLOADS" ]; then
-      wait_for_download_batch || die "one or more model downloads failed"
-    fi
+    DOWNLOAD_PID_FILE[$!]="$(basename "${entry%%|*}")"
   done
-  if [ "${#DOWNLOAD_PIDS[@]}" -gt 0 ]; then
-    wait_for_download_batch || die "one or more model downloads failed"
+  while [ "${#DOWNLOAD_PID_FILE[@]}" -gt 0 ]; do
+    reap_one_download
+  done
+
+  if [ "${#FAILED_DOWNLOADS[@]}" -gt 0 ]; then
+    echo "FAILED DOWNLOADS (${#FAILED_DOWNLOADS[@]}/${#ALL_DOWNLOAD_QUEUE[@]}):"
+    printf '  - %s\n' "${FAILED_DOWNLOADS[@]}"
+    die "${#FAILED_DOWNLOADS[@]} model download(s) failed, see list above"
   fi
 
   rm -rf "$TMP_DIR"
