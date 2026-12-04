@@ -28,7 +28,10 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
   export HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_PERFILE_SIZE=2gb
   export HF_XET_RECONSTRUCTION_DOWNLOAD_BUFFER_LIMIT=4gb
   export HF_HUB_DOWNLOAD_TIMEOUT=60
-  MAX_PARALLEL_DOWNLOADS=2
+  # aria2c writes straight to disk (no Xet buffering), so 4 files at once is safe.
+  # 4 files x 8 connections = 32 connections, same order as the measured 261 MB/s test.
+  # The Xet settings above only matter if we fall back to hf download.
+  MAX_PARALLEL_DOWNLOADS=4
 
   # Belt-and-suspenders even with xet disabled: HF_HUB_DOWNLOAD_TIMEOUT only bounds the
   # HTTP read timeout, not the whole `hf download` process, so a stuck download could still
@@ -47,30 +50,50 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
     DOWNLOAD_LIMIT_DESC="NO TIMEOUT - 'timeout' not found on PATH"
   fi
 
+  # Dec 2026: HF's Xet path (what `hf download` uses) dropped to ~20 MB/s per file,
+  # while plain HTTPS on the same resolve URL with parallel connections measured
+  # 261 MB/s from the same pod. So model files come down via aria2c, 8 connections
+  # per file. Falls back to `hf download` only if aria2c could not be installed.
+  ARIA2_OPTS=(-x 8 -s 8 -k 16M -c --file-allocation=none --auto-file-renaming=false
+    --allow-overwrite=true --connect-timeout=30 --timeout=60 --max-tries=5 --retry-wait=3
+    --summary-interval=0 --console-log-level=warn --download-result=hide)
+
   download_hf_file() {
     local url="$1"
     local dest_dir="$2"
-    local repo repo_path filename dl_tmp attempt rc start
+    local repo repo_path filename dl_tmp attempt rc start tool
     repo="$(echo "$url" | sed -E 's#https://huggingface.co/([^/]+/[^/]+)/.*#\1#')"
     repo_path="$(echo "$url" | sed -E 's#https://huggingface.co/[^/]+/[^/]+/resolve/[^/]+/##')"
     filename="$(basename "$url")"
     dl_tmp="$TMP_DIR/$filename"
     mkdir -p "$dest_dir" "$dl_tmp"
+    if command -v aria2c >/dev/null 2>&1; then tool="aria2c"; else tool="hf"; fi
     for attempt in 1 2 3; do
-      echo "Downloading: $url (attempt $attempt/3, $DOWNLOAD_LIMIT_DESC)"
+      echo "Downloading: $url (attempt $attempt/3, via $tool, $DOWNLOAD_LIMIT_DESC)"
       start=$SECONDS
       rc=0
-      # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
-      $DL_TIMEOUT_CMD env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp" || rc=$?
+      if [ "$tool" = "aria2c" ]; then
+        # Spaces in some filenames must be encoded for aria2c. -c resumes a partial
+        # file on retry, so a timeout never restarts from zero.
+        $DL_TIMEOUT_CMD aria2c "${ARIA2_OPTS[@]}" -d "$dl_tmp" -o "$filename" "${url// /%20}" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          mv -f "$dl_tmp/$filename" "$dest_dir/$filename"
+        fi
+      else
+        # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
+        $DL_TIMEOUT_CMD env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp" || rc=$?
+        if [ "$rc" -eq 0 ]; then
+          mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
+        fi
+      fi
       if [ "$rc" -eq 0 ]; then
-        mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
         echo "Finished: $filename in $((SECONDS - start))s (attempt $attempt/3)."
         return 0
       fi
       case "$rc" in
         124) echo "Download of $filename TIMED OUT after $((SECONDS - start))s (attempt $attempt/3)." ;;
         137) echo "Download of $filename ignored SIGTERM, SIGKILLed after $((SECONDS - start))s (attempt $attempt/3)." ;;
-        *)   echo "Download of $filename FAILED, hf exit $rc after $((SECONDS - start))s (attempt $attempt/3)." ;;
+        *)   echo "Download of $filename FAILED, $tool exit $rc after $((SECONDS - start))s (attempt $attempt/3)." ;;
       esac
     done
     echo "Download of $filename failed after 3 attempts."
@@ -117,6 +140,16 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
 
   if ! command -v hf >/dev/null 2>&1; then
     "$COMFY_PY" -m pip install -q -U "huggingface_hub[hf_transfer]"
+  fi
+
+  # aria2c is not in the image yet. Install it; if apt fails, downloads fall back to hf.
+  if ! command -v aria2c >/dev/null 2>&1; then
+    echo "Installing aria2c for fast parallel model downloads..."
+    if (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2) >/dev/null 2>&1; then
+      echo "aria2c installed."
+    else
+      echo "aria2c install FAILED, falling back to hf download (slower)."
+    fi
   fi
 
   # A pod missing a node is unusable and has to be redeployed, so fail fast and loud
@@ -271,26 +304,37 @@ touch "$LOG_FILE" 2>/dev/null || LOG_FILE="/dev/null"
     "${HF_MODELS[qwen_image_2.1_vae_bf16.safetensors]}|$MODELS_DIR/vae"
   )
 
-  wait_for_download_batch() {
-    local pid failed=0
-    for pid in "${DOWNLOAD_PIDS[@]}"; do
-      wait "$pid" || failed=1
-    done
-    DOWNLOAD_PIDS=()
-    return "$failed"
+  # Refill pool: keep MAX_PARALLEL_DOWNLOADS files in flight and start the next one the
+  # moment any finishes, so a big model never holds up the queue. Each file is still its
+  # own download_hf_file process with its own log lines, timeout and retries. Failures
+  # don't stop the others; every failed filename is listed at the end, then we die.
+  declare -A DOWNLOAD_PID_FILE=()
+  FAILED_DOWNLOADS=()
+
+  reap_one_download() {
+    local done_pid="" rc=0
+    wait -n -p done_pid "${!DOWNLOAD_PID_FILE[@]}" || rc=$?
+    if [ -z "$done_pid" ]; then return 0; fi
+    if [ "$rc" -ne 0 ]; then FAILED_DOWNLOADS+=("${DOWNLOAD_PID_FILE[$done_pid]}"); fi
+    unset "DOWNLOAD_PID_FILE[$done_pid]"
   }
 
-  echo "Downloading ${#ALL_DOWNLOAD_QUEUE[@]} files (max $MAX_PARALLEL_DOWNLOADS at once)..."
-  DOWNLOAD_PIDS=()
+  echo "Downloading ${#ALL_DOWNLOAD_QUEUE[@]} files (max $MAX_PARALLEL_DOWNLOADS at once, next starts as soon as one finishes)..."
   for entry in "${ALL_DOWNLOAD_QUEUE[@]}"; do
+    while [ "${#DOWNLOAD_PID_FILE[@]}" -ge "$MAX_PARALLEL_DOWNLOADS" ]; do
+      reap_one_download
+    done
     download_hf_file "${entry%%|*}" "${entry##*|}" &
-    DOWNLOAD_PIDS+=("$!")
-    if [ "${#DOWNLOAD_PIDS[@]}" -ge "$MAX_PARALLEL_DOWNLOADS" ]; then
-      wait_for_download_batch || die "one or more model downloads failed"
-    fi
+    DOWNLOAD_PID_FILE[$!]="$(basename "${entry%%|*}")"
   done
-  if [ "${#DOWNLOAD_PIDS[@]}" -gt 0 ]; then
-    wait_for_download_batch || die "one or more model downloads failed"
+  while [ "${#DOWNLOAD_PID_FILE[@]}" -gt 0 ]; do
+    reap_one_download
+  done
+
+  if [ "${#FAILED_DOWNLOADS[@]}" -gt 0 ]; then
+    echo "FAILED DOWNLOADS (${#FAILED_DOWNLOADS[@]}/${#ALL_DOWNLOAD_QUEUE[@]}):"
+    printf '  - %s\n' "${FAILED_DOWNLOADS[@]}"
+    die "${#FAILED_DOWNLOADS[@]} model download(s) failed, see list above"
   fi
 
   rm -rf "$TMP_DIR"

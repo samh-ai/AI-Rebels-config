@@ -24,19 +24,46 @@ LOG_FILE="/workspace/wan22-background.log"
   export HF_XET_HIGH_PERFORMANCE=1
   export HF_HUB_DOWNLOAD_TIMEOUT=60
 
+  # Dec 2026: HF's Xet path (what `hf download` uses) dropped to ~20 MB/s per file,
+  # while plain HTTPS on the same resolve URL with parallel connections measured
+  # 261 MB/s from the same pod. So model files come down via aria2c, 8 connections
+  # per file, 3 attempts each. Falls back to `hf download` only if aria2c is missing.
+  ARIA2_OPTS=(-x 8 -s 8 -k 16M -c --file-allocation=none --auto-file-renaming=false
+    --allow-overwrite=true --connect-timeout=30 --timeout=60 --max-tries=5 --retry-wait=3
+    --summary-interval=0 --console-log-level=warn --download-result=hide)
+
   download_hf_file() {
     local url="$1"
     local dest_dir="$2"
-    local repo repo_path filename dl_tmp
+    local repo repo_path filename dl_tmp attempt start
     repo="$(echo "$url" | sed -E 's#https://huggingface.co/([^/]+/[^/]+)/.*#\1#')"
     repo_path="$(echo "$url" | sed -E 's#https://huggingface.co/[^/]+/[^/]+/resolve/[^/]+/##')"
     filename="$(basename "$url")"
     dl_tmp="$TMP_DIR/$filename"
     mkdir -p "$dest_dir" "$dl_tmp"
-    echo "Downloading: $url"
-    # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
-    env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp"
-    mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
+    for attempt in 1 2 3; do
+      start=$SECONDS
+      if command -v aria2c >/dev/null 2>&1; then
+        echo "Downloading: $url (attempt $attempt/3, via aria2c)"
+        # Spaces in filenames must be encoded for aria2c. -c resumes a partial file on retry.
+        if timeout --kill-after=30 600 aria2c "${ARIA2_OPTS[@]}" -d "$dl_tmp" -o "$filename" "${url// /%20}"; then
+          mv -f "$dl_tmp/$filename" "$dest_dir/$filename"
+          echo "Finished: $filename in $((SECONDS - start))s (attempt $attempt/3)."
+          return 0
+        fi
+      else
+        echo "Downloading: $url (attempt $attempt/3, via hf)"
+        # All models are public: ignore any HF token so a dead or throttled one can't break downloads.
+        if timeout --kill-after=30 600 env -u HF_TOKEN -u HUGGING_FACE_HUB_TOKEN HF_HUB_DISABLE_IMPLICIT_TOKEN=1 hf download "$repo" "$repo_path" --local-dir "$dl_tmp"; then
+          mv -f "$dl_tmp/$repo_path" "$dest_dir/$filename"
+          echo "Finished: $filename in $((SECONDS - start))s (attempt $attempt/3)."
+          return 0
+        fi
+      fi
+      echo "Download of $filename FAILED after $((SECONDS - start))s (attempt $attempt/3)."
+    done
+    echo "DOWNLOAD FAILED: $filename after 3 attempts."
+    return 1
   }
 
   echo "-------------------------------------------------------"
@@ -69,6 +96,16 @@ LOG_FILE="/workspace/wan22-background.log"
 
   if ! command -v hf >/dev/null 2>&1; then
     pip install -U "huggingface_hub[hf_transfer]"
+  fi
+
+  # aria2c is not in the image yet. Install it; if apt fails, downloads fall back to hf.
+  if ! command -v aria2c >/dev/null 2>&1; then
+    echo "Installing aria2c for fast parallel model downloads..."
+    if (apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq aria2) >/dev/null 2>&1; then
+      echo "aria2c installed."
+    else
+      echo "aria2c install FAILED, falling back to hf download (slower)."
+    fi
   fi
 
   # Install custom node
