@@ -25,7 +25,7 @@ LOG_FILE="/workspace/sdxl-background.log"
   # per file, 3 attempts each. Falls back to `hf download` only if aria2c is missing.
   ARIA2_OPTS=(-x 8 -s 8 -k 16M -c --file-allocation=none --auto-file-renaming=false
     --allow-overwrite=true --connect-timeout=30 --timeout=60 --max-tries=5 --retry-wait=3
-    --summary-interval=0 --console-log-level=warn --download-result=hide)
+    --summary-interval=0 --console-log-level=warn --download-result=hide --show-console-readout=false)
 
   download_hf_file() {
     local url="$1"
